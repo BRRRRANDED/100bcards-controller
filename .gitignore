@@ -1,0 +1,9 @@
+/data/
+/dist/
+/work/
+*.jsonl
+*.log
+*.request
+*.lnk
+*.tmp
+Thumbs.db
