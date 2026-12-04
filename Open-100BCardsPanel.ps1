@@ -2,6 +2,7 @@
     [switch]$Verify,
     [string]$PreviewPath,
     [switch]$VerifyCompact,
+    [switch]$VerifyTools,
     [switch]$CreateShortcut
 )
 
@@ -50,12 +51,34 @@ public static class GamePanelWindow
 }
 
 $script:root = $PSScriptRoot
-$script:data = Join-Path $script:root 'data'
-$script:stateFile = Join-Path $script:data 'status.json'
-$script:logFile = Join-Path $script:data 'run.log'
-$script:pauseFile = Join-Path $script:data 'pause.request'
-$script:marketFile = Join-Path $script:data 'market.request'
-$script:galleryFile = Join-Path $script:data 'gallery.request'
+. (Join-Path $script:root 'ControllerTools.ps1')
+. (Join-Path $script:root 'SaveBackups.ps1')
+. (Join-Path $script:root 'PanelTools.ps1')
+
+function Set-PanelDataPath([string]$SaveSlot) {
+    $script:saveSlot = $SaveSlot
+    $script:data = Get-ControllerDataPath $script:root $SaveSlot
+    $script:stateFile = Join-Path $script:data 'status.json'
+    $script:logFile = Join-Path $script:data 'run.log'
+    $script:pauseFile = Join-Path $script:data 'pause.request'
+    $script:marketFile = Join-Path $script:data 'market.request'
+    $script:galleryFile = Join-Path $script:data 'gallery.request'
+    $script:settingsFile = Join-Path $script:data 'settings.json'
+    $script:drawFile = Join-Path $script:data 'pulls-verified.jsonl'
+}
+
+$activeSlotFile = Join-Path $script:root 'data\active-slot.txt'
+$startupNote = ''
+try {
+    $selectedSlot = if ([IO.File]::Exists($activeSlotFile)) { [IO.File]::ReadAllText($activeSlotFile).Trim() } else { '' }
+    if (!(Test-Path -LiteralPath (Get-ControllerDataPath $script:root $selectedSlot) -PathType Container)) {
+        $selectedSlot = ''
+    }
+    Set-PanelDataPath $selectedSlot
+} catch {
+    Set-PanelDataPath ''
+    $startupNote = '无法读取上次选择，当前使用原存档。'
+}
 
 [xml]$layout = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
@@ -133,7 +156,7 @@ $script:galleryFile = Join-Path $script:data 'gallery.request'
     <Grid Grid.Row="0" Margin="0,0,0,17">
       <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
       <StackPanel>
-        <TextBlock Text="1000 亿分之一" Style="{StaticResource Label}" Foreground="{StaticResource Accent}"/>
+        <TextBlock x:Name="CurrentSlotText" Style="{StaticResource Label}" Foreground="{StaticResource Accent}"/>
         <TextBlock Text="抽卡控制台" FontSize="29" FontWeight="SemiBold" Margin="0,2,0,0"/>
       </StackPanel>
       <Border Grid.Column="1" Background="#1B302F" CornerRadius="18" Padding="13,7" VerticalAlignment="Center">
@@ -177,7 +200,8 @@ $script:galleryFile = Join-Path $script:data 'gallery.request'
       <Button x:Name="MarketButton" Content="检查市场" Margin="0,0,8,0"/>
       <Button x:Name="GameButton" Content="显示游戏" Margin="0,0,8,0"/>
       <Button x:Name="MiniButton" Content="迷你窗口" Margin="0,0,8,0"/>
-      <Button x:Name="TrayButton" Content="缩到托盘"/>
+      <Button x:Name="TrayButton" Content="缩到托盘" Margin="0,0,8,0"/>
+      <Button x:Name="ToolsButton" Content="存档与礼物" MinWidth="102" Margin="0,0,8,0"/>
       <Button x:Name="StopButton" DockPanel.Dock="Right" Content="结束本轮" Foreground="#FFC7BD" Background="#322832" BorderBrush="#593E49"/>
     </DockPanel>
 
@@ -191,16 +215,25 @@ $script:galleryFile = Join-Path $script:data 'gallery.request'
         <ComboBox x:Name="NamePicker" Height="28" Width="91" Margin="0,0,6,0" VerticalContentAlignment="Center">
           <ComboBoxItem Content="虚构昵称"/><ComboBoxItem Content="固定姓名"/><ComboBoxItem Content="手动填写"/>
         </ComboBox>
-        <TextBox x:Name="FixedName" Height="28" Width="105" MaxLength="20" ToolTip="仅用于游戏的前世回忆包和同名之缘包"
+        <TextBox x:Name="FixedName" Height="28" Width="80" MaxLength="20" ToolTip="仅用于游戏的前世回忆包和同名之缘包"
                  Margin="0,0,15,0" Padding="5,2" VerticalContentAlignment="Center"
                  Foreground="#F0F4FA" Background="#233247" BorderBrush="#39516B"/>
-        <TextBlock Text="下一轮时长" Style="{StaticResource Label}" VerticalAlignment="Center" Margin="0,0,6,0"/>
+        <TextBlock Text="运行时长" Style="{StaticResource Label}" VerticalAlignment="Center" Margin="0,0,6,0"/>
         <TextBox x:Name="RunHours" Height="28" Width="36" MaxLength="3" TextAlignment="Center" VerticalContentAlignment="Center"
                  Foreground="#F0F4FA" Background="#233247" BorderBrush="#39516B"/>
         <TextBlock Text=" 小时 " Style="{StaticResource Label}" VerticalAlignment="Center"/>
         <TextBox x:Name="RunMinutes" Height="28" Width="30" MaxLength="2" TextAlignment="Center" VerticalContentAlignment="Center"
                  Foreground="#F0F4FA" Background="#233247" BorderBrush="#39516B"/>
         <TextBlock Text=" 分钟 " Style="{StaticResource Label}" VerticalAlignment="Center" Margin="0,0,10,0"/>
+        <TextBlock Text="包数上限" Style="{StaticResource Label}" VerticalAlignment="Center" Margin="0,0,5,0"/>
+        <TextBox x:Name="RunPackLimit" Height="28" Width="43" MaxLength="5" TextAlignment="Center" VerticalContentAlignment="Center"
+                 Foreground="#F0F4FA" Background="#233247" BorderBrush="#39516B" Margin="0,0,10,0"
+                 AutomationProperties.Name="下一轮包数上限" ToolTip="0 表示只按运行时间结束"/>
+        <TextBlock Text="优先开包" Style="{StaticResource Label}" VerticalAlignment="Center" Margin="0,0,5,0"/>
+        <ComboBox x:Name="PackPriority" Height="28" Width="106" Margin="0,0,10,0"
+                  VerticalContentAlignment="Center" AutomationProperties.Name="优先开包">
+          <ComboBoxItem Content="游戏当前包"/><ComboBoxItem Content="黄金名人包"/><ComboBoxItem Content="基础包"/>
+        </ComboBox>
         <Button x:Name="SaveOptions" Content="保存设置" MinHeight="28" MinWidth="65" Padding="8,2"/>
       </WrapPanel>
     </Border>
@@ -327,7 +360,7 @@ foreach ($name in @(
     'MarketButton','GameButton','StopButton','ProgressChart','ChartSpan','ActivityList',
     'BaseClock','ShelfClock','GoldClock','FooterText','UpdatedText','ChestsText','DrawList','DrawTab','ActivityTab','DrawCount',
     'FullPanel','MiniPanel','MiniButton','TrayButton','MiniState','MiniPacks','MiniStock','MiniClock','MiniLevel',
-    'MiniRun','MiniRestore','MiniTray','PinMini','SpeedPicker','NamePicker','FixedName','RunHours','RunMinutes','SaveOptions','LevelText'
+    'MiniRun','MiniRestore','MiniTray','PinMini','SpeedPicker','NamePicker','FixedName','RunHours','RunMinutes','SaveOptions','LevelText','ToolsButton','CurrentSlotText','RunPackLimit','PackPriority'
 )) {
     $script:ui[$name] = $window.FindName($name)
 }
@@ -335,10 +368,9 @@ $script:lastLogWrite = [DateTime]::MinValue
 $script:recentLines = @()
 $script:lastActivity = ''
 $script:model = $null
-$script:settingsFile = Join-Path $script:data 'settings.json'
 $script:compact = $false
 $script:trayIcon = $null
-$script:drawFile = Join-Path $script:data 'pulls-verified.jsonl'
+$script:launchProcess = $null
 $script:drawOffset = 0L
 $script:drawRows = [Collections.Generic.List[object]]::new()
 
@@ -574,6 +606,12 @@ function Load-PanelOptions {
     } else { 1440 }
     $script:ui.RunHours.Text = [string][Math]::Floor($duration / 60)
     $script:ui.RunMinutes.Text = [string]($duration % 60)
+    $script:ui.RunPackLimit.Text = if ($prefs.maxPacks -ge 0 -and $prefs.maxPacks -le 99999) { [string]$prefs.maxPacks } else { '0' }
+    $script:ui.PackPriority.SelectedIndex = switch ($prefs.packPriority) {
+        'gold' { 1 }
+        'basic' { 2 }
+        default { 0 }
+    }
 }
 
 function Save-PanelOptions {
@@ -584,6 +622,10 @@ function Save-PanelOptions {
         $hours -lt 0 -or $hours -gt 999 -or $minutes -lt 0 -or $minutes -gt 59 -or
         ($hours -eq 0 -and $minutes -eq 0)) {
         throw '请填写有效时长。小时可填 0–999，分钟可填 0–59，合计至少 1 分钟。'
+    }
+    [int]$packLimit = 0
+    if (![int]::TryParse($script:ui.RunPackLimit.Text,[ref]$packLimit) -or $packLimit -lt 0 -or $packLimit -gt 99999) {
+        throw '包数上限可填 0–99,999。填 0 时只按时长结束。'
     }
     $nameMode = switch ($script:ui.NamePicker.SelectedIndex) {
         1 { 'fixed' }
@@ -599,6 +641,12 @@ function Save-PanelOptions {
         nameMode = $nameMode
         fixedName = if ($nameMode -eq 'fixed') { $fixedName } else { '' }
         durationMinutes = $hours * 60 + $minutes
+        maxPacks = $packLimit
+        packPriority = switch ($script:ui.PackPriority.SelectedIndex) {
+            1 { 'gold' }
+            2 { 'basic' }
+            default { 'current' }
+        }
     }
     [IO.Directory]::CreateDirectory($script:data) | Out-Null
     $tempPath = "$script:settingsFile.$PID.tmp"
@@ -679,6 +727,8 @@ function Update-Panel {
     $latest = Read-PanelJson $script:stateFile
     if ($latest) { $script:model = $latest }
     $current = $script:model
+    $slotDisplay = if ($script:saveSlot) { $script:saveSlot } else { '原存档' }
+    $script:ui.CurrentSlotText.Text = "1000 亿分之一 · $slotDisplay"
     $running = $current -and $current.state -ne 'stopped' -and $null -ne (Get-OwnedProcess $current)
     $paused = [IO.File]::Exists($script:pauseFile)
     $displayState = if ($running) { if ($paused) { 'paused' } else { $current.state } } else { 'stopped' }
@@ -758,6 +808,9 @@ function Toggle-Run {
     }
 
     [IO.Directory]::CreateDirectory($script:data) | Out-Null
+    if (($script:launchProcess -and !$script:launchProcess.HasExited) -or (Test-ControllerRunLocked $script:data)) {
+        throw '此存档的游戏正在启动或退出，请稍等。'
+    }
     $prefs = Save-PanelOptions
     $untilUtc = [DateTime]::UtcNow.AddMinutes($prefs.durationMinutes).ToString('o')
     $runStamp = [DateTime]::UtcNow.ToString("yyyyMMdd'T'HHmmssfff'Z'")
@@ -765,20 +818,30 @@ function Toggle-Run {
     [IO.File]::Delete($stop)
     [IO.File]::Delete($script:pauseFile)
     $engine = Join-Path $script:root 'Run-100BCards.ps1'
-    $arguments = '-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "{0}" -Visible -StopFile "{1}" -RunUntilUtc "{2}"' -f $engine,$stop,$untilUtc
+    $arguments = '-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "{0}" -Visible -StopFile "{1}" -RunUntilUtc "{2}" -MaxPacks {3}' -f $engine,$stop,$untilUtc,$prefs.maxPacks
+    if ($script:saveSlot) { $arguments += ' -SaveSlot "' + $script:saveSlot + '"' }
     $powerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    Start-Process -FilePath $powerShell -ArgumentList $arguments -WorkingDirectory $script:root -WindowStyle Hidden
-    Set-Notice '正在用现有存档启动可见游戏窗口。'
+    $script:launchProcess = Start-Process -FilePath $powerShell -ArgumentList $arguments -WorkingDirectory $script:root -WindowStyle Hidden -PassThru
+    Set-Notice '正在启动当前存档。'
 }
 
 Load-PanelOptions
+if ($startupNote) { Set-Notice $startupNote }
+$script:ui.ToolsButton.Add_Click({
+    try {
+        Initialize-ControllerToolsWindow
+        $script:toolsWindow.Owner = $window
+        [void]$script:toolsWindow.ShowDialog()
+    } catch { Set-Notice $_.Exception.Message }
+    finally { $script:toolsWindow = $null; $script:toolsUi = $null }
+})
 $script:ui.NamePicker.Add_SelectionChanged({
     $script:ui.FixedName.IsEnabled = $script:ui.NamePicker.SelectedIndex -eq 1
 })
 $script:ui.SaveOptions.Add_Click({
     try {
         $null = Save-PanelOptions
-        Set-Notice '已保存。速度和姓名会用于当前游戏，时长从下一轮开始生效。'
+        Set-Notice '已保存当前存档的设置。时长与包数上限从下一轮生效。'
     } catch { Set-Notice $_.Exception.Message }
 })
 $script:ui.MiniButton.Add_Click({ Set-MiniMode $true })
@@ -825,6 +888,11 @@ $script:ui.StopButton.Add_Click({
 
 if ($Verify) {
     if ($VerifyCompact) { Set-MiniMode $true }
+    if ($VerifyTools) {
+        Initialize-ControllerToolsWindow
+        "Tools tabs initialized. Save: $($script:toolsUi.ToolsCurrentSlot.Text)"
+        $script:toolsWindow.Close()
+    }
     $window.Measure([Windows.Size]::new($window.Width,$window.Height))
     $window.Arrange([Windows.Rect]::new(0,0,$window.Width,$window.Height))
     $window.UpdateLayout()
@@ -863,6 +931,9 @@ if ($Verify) {
         Level = $script:ui.LevelText.Text
         RunHours = $script:ui.RunHours.Text
         RunMinutes = $script:ui.RunMinutes.Text
+        PackLimit = $script:ui.RunPackLimit.Text
+        PackPriority = $script:ui.PackPriority.Text
+        SaveSlot = $script:ui.CurrentSlotText.Text
         CollectionDisplay = $script:ui.DrawCount.Text
     } | Format-List
     return

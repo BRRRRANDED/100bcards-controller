@@ -2,11 +2,14 @@
     [switch]$Visible,
     [switch]$AllowSleep,
     [string]$RunUntilUtc,
-    [string]$StopFile
+    [string]$StopFile,
+    [string]$SaveSlot,
+    [ValidateRange(0,99999)][int]$MaxPacks
 )
 
 $ErrorActionPreference = 'Stop'
 $projectRoot = $PSScriptRoot
+. (Join-Path $projectRoot 'ControllerTools.ps1')
 $gameUrl = 'https://100bcards.com/'
 $gameOrigin = 'https://100bcards.com'
 $script:messageId = 0
@@ -197,7 +200,7 @@ public sealed class GameBrowser : IDisposable
 '@
 
 $gameControls = @'
-(expectedOrigin, claimPending, clickId, mode, fillName) => {
+(expectedOrigin, claimPending, clickId, mode, fillName, packPriority) => {
     if (location.origin !== expectedOrigin) return {state: 'unavailable'};
 
     const byId = (id) => document.getElementById(id);
@@ -241,7 +244,7 @@ $gameControls = @'
         return result('loading');
     }
 
-    const action = (element, title, parent, id = element?.id, offer = '', beforeClick = null) => {
+    const action = (element, title, parent, id = element?.id, offer = '', beforeClick = null, scroll = !!offer) => {
         if (!(element instanceof HTMLButtonElement) || !visible(element) || element.disabled ||
             element.getAttribute('aria-disabled') === 'true' || element.getAttribute('aria-busy') === 'true' || !parent.contains(element)) return null;
         if (!title.test(element.getAttribute('aria-label') || text(element))) return null;
@@ -251,7 +254,7 @@ $gameControls = @'
         let x = Math.round((Math.max(0, bounds.left) + Math.min(innerWidth, bounds.right)) / 2);
         let y = Math.round((Math.max(0, bounds.top) + Math.min(innerHeight, bounds.bottom)) / 2);
         if (!element.contains(document.elementFromPoint(x, y))) {
-            if (!offer) return null;
+            if (!scroll) return null;
             if (clicked) {
                 element.scrollIntoView({block: 'center', inline: 'nearest', behavior: 'instant'});
                 const position = element.getBoundingClientRect();
@@ -303,6 +306,9 @@ $gameControls = @'
         return action(byId('binderButton'), /^(图鉴|圖鑑|collection)$/i, document.body) || result('transition');
     }
     if (mode === 'paused') return result('paused');
+    if (mode === 'finish' && !visible(byId('resultView'))) {
+        return visible(byId('homeView')) || marketVisible ? result('packLimit') : result('transition');
+    }
     if (mode === 'market' && !marketVisible) return marketButton() || result('transition');
 
     if (marketVisible) {
@@ -376,8 +382,10 @@ $gameControls = @'
             if (next) return report(next);
         }
         const leave = /^(下一包|下一個卡包|返回开包|返回開包|next pack|back to (?:opening|packs|open(?:ing)? packs))(?:\s*[→›»])?$/i;
-        const advance = action(byId('againButton'), leave, drawResult)
-            || action(byId('resultBack'), /^(返回开包|返回開包|back to (?:opening|packs|open(?:ing)? packs))$/i, drawResult);
+        const backButton = () => action(byId('resultBack'), /^(返回开包|返回開包|back to (?:opening|packs|open(?:ing)? packs))$/i, drawResult);
+        const advance = mode === 'finish'
+            ? backButton() || action(byId('againButton'), /^(返回开包|返回開包|back to (?:opening|packs|open(?:ing)? packs))$/i, drawResult)
+            : action(byId('againButton'), leave, drawResult) || backButton();
         return report(advance || result('transition'));
     }
     if (galleryOpen()) return result('gallery');
@@ -390,12 +398,150 @@ $gameControls = @'
         return action(byId('levelChest'), /^(宝箱|寶箱|chest|level chest)(?:\s*\d+)?$/i, home, 'openChest')
             || result('chests');
     }
+    if (byId('stage')?.classList.contains('swapping')) return result('transition');
+    const tray = byId('tray');
+    const preferred = {
+        gold: ['goldFamous:1', /^(?:黄金名人包|黃金名人包|gold(?:en)? (?:famous|celebrity)(?: pack)?)(?:\s+1\s*(?:张|張|cards?))?$/i],
+        basic: ['base:1', /^(?:基础包|基礎包|basic pack|base pack)(?:\s+1\s*(?:张|張|cards?))?$/i]
+    }[packPriority];
+    if (tray && preferred) {
+        const [key, label] = preferred;
+        const choice = tray.querySelector('button.tray-pack[data-pack="' + key + '"]');
+        const count = text(choice?.querySelector('.tray-count'));
+        if (!/^×\s*0$/.test(count)) {
+            const switchPack = action(choice, label, tray, 'selectPack:' + key, '', null, true);
+            if (switchPack) return switchPack;
+        }
+    }
     if (stock === 0) return marketButton() || result('empty');
-    return action(byId('baseBatchButton'), /^(基础包连抽|基礎包連抽|(?:base|basic) (?:pack )?(?:batch|auto)[ -]?(?:draw|open)(?:ing)?)$/i, document.body)
-        || action(byId('pouch'), /^(点击开包，或向右拖动封口|點擊開包，或向右拖動封口|(?:click|tap) to open(?:[,. ]|$))/i, home)
+    return action(byId('pouch'), /^(点击开包，或向右拖动封口|點擊開包，或向右拖動封口|(?:click|tap) to open(?:[,. ]|$))/i, home)
         || result('transition');
 }
 '@
+
+$giftControls = @'
+(origin, step, code) => {
+    if (location.origin !== origin) return {status:'unavailable'};
+    const byId = id => document.getElementById(id);
+    const visible = e => !!e && !e.closest('[hidden],[inert]') && e.getClientRects().length > 0;
+    const text = e => (e?.textContent || '').trim().replace(/\s+/g, ' ');
+    const matches = (e, pattern) => e instanceof HTMLButtonElement && visible(e) && !e.disabled &&
+        e.getAttribute('aria-disabled') !== 'true' && pattern.test(e.getAttribute('aria-label') || text(e));
+    const dialog = byId('dialog');
+    const field = dialog?.querySelector('textarea#giftInput');
+    const submit = dialog?.querySelector('button[data-gift="claim"]');
+    const confirm = dialog?.querySelector('button[data-gift="confirm"]');
+    const resultVisible = visible(byId('resultView'));
+    const back = byId('resultBack');
+    const giftResult = resultVisible && /^(返回|back)$/i.test(text(byId('resultBackLabel')));
+    const giftLabel = /^(礼物|禮物|gifts?)$/i;
+    const claimLabel = /^(领取|領取|确认领取|確認領取|claim|confirm claim)$/i;
+    const amount = text(dialog?.querySelector('#giftQuota')).match(/(\d+)\s*\/\s*(\d+)/);
+    const message = text(dialog?.querySelector('#giftMessage'));
+    if (dialog?.open && giftLabel.test(text(byId('dialogTitle')))) {
+        if ((amount && Number(amount[1]) >= Number(amount[2])) ||
+            /礼物已领完|禮物已領完|daily gift limit/i.test(message)) return {status:'quota'};
+        if (step !== 'open' && step !== 'submit') {
+            if (/已拥有|已擁有|already (?:have|own)/i.test(message)) return {status:'owned'};
+            if (/无法识别|無法識別|not recognized|invalid/i.test(message)) return {status:'invalid'};
+        }
+        if (step === 'open' && visible(field)) return {status:'ready'};
+        if (step === 'submit' && visible(field) && !field.readOnly && !field.disabled && matches(submit, claimLabel)) {
+            field.value = code;
+            field.dispatchEvent(new Event('input', {bubbles:true}));
+            if (field.value !== code) return {status:'blocked'};
+            submit.click();
+            return {status:'submitted'};
+        }
+        if (step === 'confirm' && matches(confirm, claimLabel) && !visible(field)) {
+            confirm.click();
+            return {status:'confirmed'};
+        }
+    }
+    if (giftResult && (step === 'verify' || step === 'return')) {
+        if (step === 'return' && matches(back, /^(返回|back)$/i)) {
+            back.click();
+            return {status:'returned'};
+        }
+        const rarity = text(byId('personCard')?.querySelector('.rarity')).toUpperCase();
+        if (/^(N|R|SR|SSR|UR)$/.test(rarity)) return {status:'received',rarity};
+    }
+    if (step === 'open' && !document.querySelector('dialog[open]') && !resultVisible && visible(byId('homeView'))) {
+        const entry = byId('giftButton');
+        if (!matches(entry, giftLabel)) return {status:'locked'};
+        entry.click();
+        return {status:'opened'};
+    }
+    return {status:'blocked'};
+}
+'@
+
+function Invoke-GameGiftStep($Browser, [string]$Session, [string]$Origin, [string]$Step, [string]$Code = '') {
+    $originJson = ConvertTo-Json -Compress -InputObject $Origin
+    $stepJson = ConvertTo-Json -Compress -InputObject $Step
+    $codeJson = ConvertTo-Json -Compress -InputObject $Code
+    $response = Invoke-BrowserCommand $Browser 'Runtime.evaluate' @{
+        expression = "($giftControls)($originJson, $stepJson, $codeJson)"
+        returnByValue = $true
+    } $Session
+    if ($response.exceptionDetails -or !$response.result.value) { throw '未能读取游戏礼物界面。' }
+    return $response.result.value
+}
+
+function Invoke-GameGiftBatch($Browser, [string]$Session, [string]$Origin, [string]$PauseFile, [string[]]$Codes) {
+    $received = $owned = $invalid = $ssr = $ur = 0
+    $ended = '已处理清单'
+    foreach ($code in $Codes) {
+        if (!(Test-GameRunActive) -or ![IO.File]::Exists($PauseFile)) {
+            $ended = '操作已中止'
+            break
+        }
+
+        $page = Invoke-GameGiftStep $Browser $Session $Origin 'open'
+        if ($page.status -eq 'opened') {
+            $page = Invoke-GameGiftStep $Browser $Session $Origin 'open'
+        }
+        if ($page.status -eq 'ready') {
+            $page = Invoke-GameGiftStep $Browser $Session $Origin 'submit' $code
+        }
+        if ($page.status -eq 'submitted') {
+            Wait-GameDelay 250
+            if (!(Test-GameRunActive) -or ![IO.File]::Exists($PauseFile)) {
+                $ended = '操作已中止'
+                break
+            }
+            $page = Invoke-GameGiftStep $Browser $Session $Origin 'confirm'
+        }
+        if ($page.status -eq 'confirmed') {
+            for ($attempt = 0; $attempt -lt 5; $attempt++) {
+                Wait-GameDelay 250
+                if (!(Test-GameRunActive)) { break }
+                $page = Invoke-GameGiftStep $Browser $Session $Origin 'verify'
+                if ($page.status -ne 'blocked') { break }
+            }
+        }
+        if ($page.status -eq 'received') {
+            $received++
+            if ($page.rarity -eq 'SSR') { $ssr++ }
+            if ($page.rarity -eq 'UR') { $ur++ }
+            $next = Invoke-GameGiftStep $Browser $Session $Origin 'return'
+            if ($next.status -eq 'returned') { continue }
+            $ended = '已领取，需手动返回主页'
+            break
+        }
+        if ($page.status -eq 'owned') { $owned++; continue }
+        if ($page.status -eq 'invalid') { $invalid++; continue }
+
+        $ended = switch ($page.status) {
+            'quota' { '已达到游戏今日礼物限额' }
+            'locked' { '礼物入口尚未开放，请检查游戏等级' }
+            default { '游戏页尚未就绪或存在其他弹窗，请回到主页后重试' }
+        }
+        break
+    }
+
+    Write-GameLog "礼物处理：$ended。领取 $received（SSR $ssr、UR $ur），已拥有 $owned，无法识别 $invalid。"
+}
 
 $collectionScanner = @'
 (expectedOrigin) => {
@@ -540,14 +686,15 @@ function Connect-GameTab($Browser, [string]$Url) {
     return $session
 }
 
-function Get-GameState($Browser, [string]$Session, [string]$Origin, [bool]$ClaimPending = $false, [string]$ClickId = '', [string]$Mode = '', [string]$FillName = '') {
+function Get-GameState($Browser, [string]$Session, [string]$Origin, [bool]$ClaimPending = $false, [string]$ClickId = '', [string]$Mode = '', [string]$FillName = '', [string]$PackPriority = '') {
     $quotedOrigin = ConvertTo-Json -Compress -InputObject $Origin
     $pendingJson = ConvertTo-Json -Compress -InputObject $ClaimPending
     $clickJson = ConvertTo-Json -Compress -InputObject $ClickId
     $modeJson = ConvertTo-Json -Compress -InputObject $Mode
     $nameJson = ConvertTo-Json -Compress -InputObject $FillName
+    $priorityJson = ConvertTo-Json -Compress -InputObject $PackPriority
     $response = Invoke-BrowserCommand $Browser 'Runtime.evaluate' @{
-        expression = "($gameControls)($quotedOrigin, $pendingJson, $clickJson, $modeJson, $nameJson)"
+        expression = "($gameControls)($quotedOrigin, $pendingJson, $clickJson, $modeJson, $nameJson, $priorityJson)"
         returnByValue = $true
     } $Session
     if ($response.exceptionDetails -or !$response.result.value) { throw '未能读取游戏界面。' }
@@ -642,6 +789,7 @@ function Update-WorkerOptions {
         }
         $script:workerSpeed = if ($opts.speed -eq 'standard') { 'standard' } else { 'fast' }
         $script:workerNameMode = if ($opts.nameMode -in 'fixed','off') { [string]$opts.nameMode } else { 'fictional' }
+        $script:workerPackPriority = if ($opts.packPriority -in 'gold','basic') { [string]$opts.packPriority } else { '' }
         $chosen = ([string]$opts.fixedName).Trim()
         $script:workerFixedName = if ($chosen.Length -le 20 -and $chosen -notmatch '[\p{Cc}\p{Cf}]') { $chosen } else { '' }
         $script:lastOptionStamp = $stamp
@@ -682,6 +830,8 @@ function Write-PanelState([string]$State, $Browser, $Page) {
         cardIndex = $Page.cardIndex
         cardTotal = $Page.cardTotal
         updatedUtc = $stamp
+        controllerVersion = '1.2.1'
+        giftRequestId = $script:giftRequestId
         runnerPid = $PID
         browserPid = $browserId
         browserStartedUtc = $browserStart
@@ -714,7 +864,7 @@ function Start-Game {
     if (!(Test-GameRunActive)) { return }
 
     $chromePath = Find-Chrome
-    $dataRoot = Join-Path $projectRoot 'data'
+    $dataRoot = Get-ControllerDataPath $projectRoot $SaveSlot
     [IO.Directory]::CreateDirectory($dataRoot) | Out-Null
     $profile = Join-Path $dataRoot 'chrome-profile'
     $script:compileRoot = Join-Path $dataRoot 'temp'
@@ -739,6 +889,10 @@ function Start-Game {
     $pauseRequest = Join-Path $dataRoot 'pause.request'
     $marketRequest = Join-Path $dataRoot 'market.request'
     $galleryRequest = Join-Path $dataRoot 'gallery.request'
+    $script:giftRequestId = [guid]::NewGuid().ToString('N')
+    $giftRequest = Join-Path $dataRoot "gift-$script:giftRequestId.request"
+    $roundStartPacks = $null
+    $roundLimitReached = $false
     $lockFile = Join-Path $dataRoot 'run.lock'
     try {
         $lock = [IO.File]::Open($lockFile, 'OpenOrCreate', 'ReadWrite', 'None')
@@ -822,14 +976,43 @@ function Start-Game {
                         'fixed' { $script:workerFixedName }
                         default { '' }
                     }
+                    if ([IO.File]::Exists($giftRequest)) {
+                        try {
+                            $codes = @(Get-SharedGiftCodes ([IO.File]::ReadAllText($giftRequest)))
+                            if ($codes.Count -and [IO.File]::Exists($pauseRequest)) {
+                                Invoke-GameGiftBatch $browser $session $gameOrigin $pauseRequest $codes
+                                $script:nextCollectionScan = [DateTime]::MinValue
+                            }
+                        } catch {
+                            Write-GameLog '礼物处理已中止，请返回游戏主页并检查清单后重试。'
+                        } finally {
+                            [IO.File]::Delete($giftRequest)
+                        }
+                    }
                     $now = [DateTime]::UtcNow
+                    $finishing = $MaxPacks -gt 0 -and $null -ne $roundStartPacks -and
+                        $script:panelPacks -ge ($roundStartPacks + $MaxPacks)
                     $mode = if ([IO.File]::Exists($galleryRequest)) { 'gallery' }
                         elseif ([IO.File]::Exists($pauseRequest)) { 'paused' }
                         elseif ([IO.File]::Exists($marketRequest)) { 'market' }
+                        elseif ($finishing) { 'finish' }
                         elseif ($now -ge $nextMarketCheck) { 'scan' }
                         else { '' }
-                    $status = Get-GameState $browser $session $gameOrigin $claimPending '' $mode $fillName
+                    $status = Get-GameState $browser $session $gameOrigin $claimPending '' $mode $fillName $script:workerPackPriority
+                    if ($null -eq $roundStartPacks -and $null -ne $status.packs -and $status.state -notin 'loading','unavailable') {
+                        $roundStartPacks = [int]$status.packs
+                    }
+                    if ($MaxPacks -gt 0 -and $null -ne $roundStartPacks -and $null -ne $status.packs -and
+                        $status.packs -ge ($roundStartPacks + $MaxPacks) -and $mode -notin 'paused','finish') {
+                        $mode = 'finish'
+                        $status = Get-GameState $browser $session $gameOrigin $claimPending '' $mode $fillName $script:workerPackPriority
+                    }
                     Save-CardDraw $status
+                    if ($status.state -eq 'packLimit') {
+                        Write-PanelState $status.state $browser $status
+                        $roundLimitReached = $true
+                        break
+                    }
                     if ($status.state -eq 'cooldown' -and $now -ge $script:nextCollectionScan) {
                         $counts = Read-GameCollection $browser $session $gameOrigin
                         if ($counts) {
@@ -896,7 +1079,7 @@ function Start-Game {
 
                         if (!(Test-GameRunActive)) { break }
                         if ([IO.File]::Exists($pauseRequest) -and $mode -ne 'gallery') { continue }
-                        $clickedState = Get-GameState $browser $session $gameOrigin $claimPending $status.id $mode $fillName
+                        $clickedState = Get-GameState $browser $session $gameOrigin $claimPending $status.id $mode $fillName $script:workerPackPriority
                         if (!$clickedState.clicked) {
                             Wait-GameDelay 1000
                             continue
@@ -945,16 +1128,20 @@ function Start-Game {
                 Close-GameBrowser $browser
                 $browser = $null
             }
+            if ($roundLimitReached) { break }
             Wait-GameDelay ($failureDelay * 1000)
             $failureDelay = [Math]::Min($failureDelay * 2, 300)
         }
         Write-PanelState 'stopped' $null $null
         if ($StopFile -and [IO.File]::Exists($StopFile)) {
             Write-GameLog '收到主动停止请求，游戏已安全退出。'
+        } elseif ($roundLimitReached) {
+            Write-GameLog "已达到本轮 $MaxPacks 包上限，游戏已安全退出。"
         } elseif ($RunUntilUtc) {
             Write-GameLog '已到计划结束时间，游戏已安全退出。'
         }
     } finally {
+        [IO.File]::Delete($giftRequest)
         if ($keepAwake) { [GameBrowser]::SetThreadExecutionState([uint32]2147483648) | Out-Null }
         $lock.Dispose()
     }
